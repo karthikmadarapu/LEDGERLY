@@ -1,0 +1,9 @@
+week 1:
+1.Double entry Bookkeeping
+2.Idempotency
+3.Live app on public url
+4.GitHub actions live
+5.Flyway tables: accounts, transfers, ledger entries, idempotency keys
+6.Create an account, and read a balance as the sum of its entries
+7. Transfer: one debit and one credit, saved in one database transaction
+8.Idempotency key saved in that same transaction, with a unique constraint
