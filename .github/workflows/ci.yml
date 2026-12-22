@@ -1,0 +1,50 @@
+name: CI
+
+# Run on every PR into main, and again after something is merged/pushed to main.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# The jobs only need to read the code.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      # 1. Download the repo's code onto the runner.
+      - uses: actions/checkout@v7
+
+      # 2. Install Java 21 and cache ~/.m2 so dependencies aren't re-downloaded every run.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # 3. Compile, run all tests (Testcontainers uses the runner's Docker), build the jar.
+      - name: Build and test
+        run: ./mvnw -B verify
+
+      # 4. Only if something failed: save the test reports so you can download and read them.
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: surefire-reports
+          path: target/surefire-reports
+          retention-days: 7
+
+  docker-build:
+    # Only start once build-and-test has passed.
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Prove the Dockerfile still builds. Nothing is pushed anywhere.
+      - name: Build Docker image
+        run: docker build -t ledgerly:ci .
