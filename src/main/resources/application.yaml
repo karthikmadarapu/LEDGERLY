@@ -4,6 +4,10 @@ spring:
   # Database connection comes from environment variables, never from this file:
   #   SPRING_DATASOURCE_URL, SPRING_DATASOURCE_USERNAME, SPRING_DATASOURCE_PASSWORD
   # (set them in Render's dashboard using your Neon connection details)
+  jpa:
+    hibernate:
+      # Flyway owns the schema. Hibernate only checks that entities match the tables.
+      ddl-auto: validate
 
 server:
   # Render tells the app which port to listen on through PORT.
