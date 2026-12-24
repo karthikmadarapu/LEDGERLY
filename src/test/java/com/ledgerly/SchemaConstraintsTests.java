@@ -25,12 +25,12 @@ class SchemaConstraintsTests {
 
 	private UUID account(String name) {
 		return jdbc.queryForObject(
-				"INSERT INTO accounts (name, currency) VALUES (?, 'INR') RETURNING id", UUID.class, name);
+				"INSERT INTO accounts (name, currency) VALUES (?, 'CAD') RETURNING id", UUID.class, name);
 	}
 
 	private UUID transfer(UUID from, UUID to, long amount) {
 		return jdbc.queryForObject(
-				"INSERT INTO transfers (from_account_id, to_account_id, amount, currency) VALUES (?, ?, ?, 'INR') RETURNING id",
+				"INSERT INTO transfers (from_account_id, to_account_id, amount, currency) VALUES (?, ?, ?, 'CAD') RETURNING id",
 				UUID.class, from, to, amount);
 	}
 
