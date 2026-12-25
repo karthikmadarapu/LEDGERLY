@@ -8,6 +8,12 @@ spring:
     hibernate:
       # Flyway owns the schema. Hibernate only checks that entities match the tables.
       ddl-auto: validate
+    # Close the database connection when the service method ends, not after the HTTP response is written.
+    open-in-view: false
+  mvc:
+    problemdetails:
+      # Error responses become JSON like {"status":422,"detail":"...why..."} (RFC 9457).
+      enabled: true
 
 server:
   # Render tells the app which port to listen on through PORT.
