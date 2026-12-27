@@ -70,6 +70,7 @@ class TransferApiTests {
 	void transferMovesMoneyWithOneDebitAndOneCredit() throws Exception {
 		UUID a = account("CAD");
 		UUID b = account("CAD");
+		TestFunding.fund(jdbc, a, 1000); // A starts with $10.00
 
 		String body = postTransfer(a, b, 500, "CAD")
 				.andExpect(status().isCreated())
@@ -78,7 +79,7 @@ class TransferApiTests {
 				.andReturn().getResponse().getContentAsString();
 		UUID transferId = UUID.fromString(JsonPath.read(body, "$.id"));
 
-		assertThat(balance(a)).isEqualTo(-500);
+		assertThat(balance(a)).isEqualTo(500);
 		assertThat(balance(b)).isEqualTo(500);
 
 		// Double-entry: exactly two entries for this transfer, and they add up to 0.
@@ -96,6 +97,7 @@ class TransferApiTests {
 	void ifAnythingFailsAfterTheTransferNothingIsSaved() {
 		UUID a = account("CAD");
 		UUID b = account("CAD");
+		TestFunding.fund(jdbc, a, 1000);
 
 		// Run the transfer inside a transaction, then fail before commit
 		// (this is exactly what happens in item 8 if saving the idempotency key fails).
@@ -107,8 +109,32 @@ class TransferApiTests {
 		// All or nothing: no transfer row, no entries, balances untouched.
 		Integer transfersForA = jdbc.queryForObject("SELECT COUNT(*) FROM transfers WHERE from_account_id = ?", Integer.class, a);
 		assertThat(transfersForA).isZero();
-		assertThat(balance(a)).isZero();
+		assertThat(balance(a)).isEqualTo(1000);
 		assertThat(balance(b)).isZero();
+	}
+
+	@Test
+	void notEnoughMoneyIsRejected() throws Exception {
+		UUID a = account("CAD");
+		UUID b = account("CAD");
+		TestFunding.fund(jdbc, a, 300); // $3.00
+
+		postTransfer(a, b, 500, "CAD") // tries to send $5.00
+				.andExpect(status().is(422))
+				.andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("Insufficient funds")));
+		assertThat(balance(a)).isEqualTo(300);
+		assertThat(balance(b)).isZero();
+	}
+
+	@Test
+	void sendingTheExactBalanceIsAllowed() throws Exception {
+		UUID a = account("CAD");
+		UUID b = account("CAD");
+		TestFunding.fund(jdbc, a, 500);
+
+		postTransfer(a, b, 500, "CAD").andExpect(status().isCreated());
+		assertThat(balance(a)).isZero();
+		assertThat(balance(b)).isEqualTo(500);
 	}
 
 	@Test

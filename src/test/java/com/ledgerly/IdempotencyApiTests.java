@@ -48,8 +48,11 @@ class IdempotencyApiTests {
 	@Autowired
 	IdempotentTransferService idempotentTransfers;
 
+	/** A CAD account that starts with $10.00 (1000 cents). */
 	private UUID account() {
-		return accounts.create("Test", "CAD").getId();
+		UUID id = accounts.create("Test", "CAD").getId();
+		TestFunding.fund(jdbc, id, 1000);
+		return id;
 	}
 
 	private ResultActions postTransfer(String key, UUID from, UUID to, long amount) throws Exception {
@@ -86,8 +89,8 @@ class IdempotencyApiTests {
 		assertThat((String) JsonPath.read(second, "$.id")).isEqualTo(JsonPath.read(first, "$.id"));
 		// ...but the money moved once.
 		assertThat(transfersFrom(a)).isEqualTo(1);
-		assertThat(accounts.balance(a)).isEqualTo(-500);
-		assertThat(accounts.balance(b)).isEqualTo(500);
+		assertThat(accounts.balance(a)).isEqualTo(500);  // 1000 - 500, once
+		assertThat(accounts.balance(b)).isEqualTo(1500); // 1000 + 500, once
 	}
 
 	@Test
@@ -102,7 +105,7 @@ class IdempotencyApiTests {
 				.andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("different request")));
 
 		assertThat(transfersFrom(a)).isEqualTo(1);
-		assertThat(accounts.balance(a)).isEqualTo(-500); // still only the first transfer
+		assertThat(accounts.balance(a)).isEqualTo(500); // still only the first transfer
 	}
 
 	@Test
@@ -111,7 +114,7 @@ class IdempotencyApiTests {
 		UUID b = account();
 		postTransfer(UUID.randomUUID().toString(), a, b, 500).andExpect(status().isCreated());
 		postTransfer(UUID.randomUUID().toString(), a, b, 500).andExpect(status().isCreated());
-		assertThat(accounts.balance(a)).isEqualTo(-1000);
+		assertThat(accounts.balance(a)).isZero(); // 1000 - 500 - 500
 	}
 
 	@Test
@@ -149,7 +152,7 @@ class IdempotencyApiTests {
 			assertThat(r1.get()).isEqualTo(r2.get());
 		}
 		assertThat(transfersFrom(a)).isEqualTo(1);
-		assertThat(accounts.balance(a)).isEqualTo(-500);
-		assertThat(accounts.balance(b)).isEqualTo(500);
+		assertThat(accounts.balance(a)).isEqualTo(500);
+		assertThat(accounts.balance(b)).isEqualTo(1500);
 	}
 }
