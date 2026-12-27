@@ -14,6 +14,9 @@ import com.ledgerly.account.AccountRepository;
  *
  * If anything fails half-way (crash, constraint, exception), the whole transaction rolls back:
  * no transfer, no debit, no credit. Money can never vanish or appear.
+ *
+ * Week 2: lock both accounts (in a fixed order) BEFORE checking the balance,
+ * so two transfers can't both spend the same money, and can't deadlock.
  */
 @Service
 public class TransferService {
@@ -38,13 +41,26 @@ public class TransferService {
 		if (cmd.fromAccountId().equals(cmd.toAccountId())) {
 			throw new TransferRejectedException("Cannot transfer to the same account");
 		}
+
+		// STEP 1 - LOCK both account rows, always smaller id first (prevents deadlock).
+		// From here until COMMIT/ROLLBACK, no other transfer can touch these two accounts.
+		lockBothInOrder(cmd.fromAccountId(), cmd.toAccountId());
 		Account from = findAccount(cmd.fromAccountId());
 		Account to = findAccount(cmd.toAccountId());
+
 		if (!from.getCurrency().equals(cmd.currency()) || !to.getCurrency().equals(cmd.currency())) {
 			throw new TransferRejectedException("Transfer currency " + cmd.currency()
 					+ " must match both accounts (" + from.getCurrency() + ", " + to.getCurrency() + ")");
 		}
 
+		// STEP 2 - CHECK the balance. Safe now: we hold the lock, so nobody else can
+		// add or remove entries for this account until we're done.
+		long balance = accounts.balanceOf(from.getId());
+		if (balance < cmd.amount()) {
+			throw new InsufficientFundsException(from.getId(), balance, cmd.amount());
+		}
+
+		// STEP 3 - WRITE.
 		// 1. The event: "from paid to, amount".
 		Transfer transfer = transfers.save(new Transfer(from.getId(), to.getId(), cmd.amount(), cmd.currency()));
 
@@ -60,6 +76,24 @@ public class TransferService {
 		return transfers.findById(id).orElseThrow(() -> new TransferNotFoundException(id));
 	}
 
+	/**
+	 * Deadlock prevention: every transfer locks the "smaller" id first.
+	 * A->B and B->A then both start by locking the same account, so one simply waits
+	 * for the other instead of each holding one lock and waiting for the other's.
+	 * (Any fixed order works, as long as EVERY transfer uses the same one.)
+	 */
+	private void lockBothInOrder(UUID x, UUID y) {
+		UUID first = x.compareTo(y) < 0 ? x : y;
+		UUID second = first.equals(x) ? y : x;
+		lock(first);
+		lock(second);
+	}
+
+	private void lock(UUID id) {
+		accounts.findByIdForUpdate(id).orElseThrow(() -> new AccountNotFoundException(id));
+	}
+
+	/** Already locked by lockBothInOrder, so this comes from Hibernate's cache, no extra query. */
 	private Account findAccount(UUID id) {
 		return accounts.findById(id).orElseThrow(() -> new AccountNotFoundException(id));
 	}
