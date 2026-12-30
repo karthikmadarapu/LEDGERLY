@@ -11,6 +11,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,6 +20,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import com.ledgerly.account.AccountService;
+import com.ledgerly.idempotency.IdempotentTransferService;
 import com.ledgerly.transfer.InsufficientFundsException;
 import com.ledgerly.transfer.TransferCommand;
 import com.ledgerly.transfer.TransferService;
@@ -27,6 +29,15 @@ import com.ledgerly.transfer.TransferService;
  * Week 2: many transfers at the SAME moment.
  * Problem A: two transfers must not both spend the same money (race condition).
  * Problem B: A->B and B->A at the same time must not deadlock.
+ *
+ * Rules these tests follow (otherwise they prove nothing):
+ * - real Postgres (Testcontainers), because in-memory databases lock differently;
+ * - a start gate (CountDownLatch), so all threads really overlap instead of starting one by one;
+ * - NO @Transactional on the test: each transfer runs in its own transaction, like a real request.
+ *
+ * Connection pool: Hikari's default is 10 connections, so with 100 threads at most
+ * 10 transfers are inside the database at once and the rest wait for a free connection.
+ * That's normal: the locks are still contested by 10 transactions at a time.
  */
 @Import(TestcontainersConfiguration.class)
 @SpringBootTest
@@ -41,6 +52,9 @@ class TransferConcurrencyTests {
 	@Autowired
 	JdbcTemplate jdbc;
 
+	@Autowired
+	IdempotentTransferService idempotentTransfers;
+
 	private UUID account(long openingBalance) {
 		UUID id = accounts.create("Test", "CAD").getId();
 		if (openingBalance > 0) {
@@ -49,15 +63,29 @@ class TransferConcurrencyTests {
 		return id;
 	}
 
-	/** Runs all tasks at exactly the same moment and returns what each one did. */
+	/** Runs all transfers at exactly the same moment, straight through TransferService. */
 	private List<Outcome> runAtOnce(List<TransferCommand> commands) throws InterruptedException {
+		return runAtOnce(commands, transfers::transfer);
+	}
+
+	/**
+	 * Runs all transfers through IdempotentTransferService, each with its own key:
+	 * the same path a real POST /api/transfers request takes.
+	 */
+	private List<Outcome> runAtOnceLikeRealRequests(List<TransferCommand> commands) throws InterruptedException {
+		return runAtOnce(commands, cmd -> idempotentTransfers.transfer(UUID.randomUUID().toString(), cmd));
+	}
+
+	/** Runs all tasks at exactly the same moment and returns what each one did. */
+	private List<Outcome> runAtOnce(List<TransferCommand> commands, Function<TransferCommand, ?> send)
+			throws InterruptedException {
 		CountDownLatch gate = new CountDownLatch(1);
 		List<Future<?>> futures = new ArrayList<>();
 		try (ExecutorService pool = Executors.newFixedThreadPool(commands.size())) {
 			for (TransferCommand cmd : commands) {
 				Callable<Object> task = () -> {
-					gate.await();
-					return transfers.transfer(cmd);
+					gate.await(); // every thread waits here until the gate opens
+					return send.apply(cmd);
 				};
 				futures.add(pool.submit(task));
 			}
@@ -81,6 +109,81 @@ class TransferConcurrencyTests {
 	enum Outcome {
 		OK, INSUFFICIENT_FUNDS, OTHER_ERROR
 	}
+
+	private static List<TransferCommand> times(int n, TransferCommand cmd) {
+		List<TransferCommand> list = new ArrayList<>();
+		for (int i = 0; i < n; i++) {
+			list.add(cmd);
+		}
+		return list;
+	}
+
+	/**
+	 * The checks that must hold after ANY burst of transfers:
+	 * - none of the test's accounts went negative;
+	 * - every transfer has exactly 2 entries that sum to 0 (double-entry);
+	 * - all entries in the whole ledger sum to 0 (no money created or destroyed).
+	 */
+	private void assertLedgerIsConsistent(UUID... testAccounts) {
+		for (UUID id : testAccounts) {
+			assertThat(accounts.balance(id)).as("balance of %s", id).isNotNegative();
+		}
+		Integer unbalancedTransfers = jdbc.queryForObject("""
+				SELECT COUNT(*) FROM (
+				    SELECT transfer_id FROM ledger_entries
+				    GROUP BY transfer_id
+				    HAVING COUNT(*) <> 2 OR SUM(amount) <> 0
+				) broken""", Integer.class);
+		assertThat(unbalancedTransfers).as("transfers without exactly 2 entries summing to 0").isZero();
+		Long wholeLedger = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM ledger_entries", Long.class);
+		assertThat(wholeLedger).as("sum of every entry in the ledger").isZero();
+	}
+
+	// ---------------------------------------------------------------- item 2: the 100-transfer tests
+
+	@Test
+	void hundredTransfersAtOnceRunOutOfMoneyExactly() throws Exception {
+		UUID a = account(1000); // $10.00
+		UUID b = account(0);
+
+		// 100 x $0.50 = $50.00 requested, but A only has $10.00.
+		List<Outcome> outcomes = runAtOnceLikeRealRequests(times(100, new TransferCommand(a, b, 50, "CAD")));
+
+		// 1000 / 50 = exactly 20 can succeed; the other 80 must be refused, not overdraw.
+		assertThat(outcomes).filteredOn(o -> o == Outcome.OK).hasSize(20);
+		assertThat(outcomes).filteredOn(o -> o == Outcome.INSUFFICIENT_FUNDS).hasSize(80);
+		assertThat(outcomes).doesNotContain(Outcome.OTHER_ERROR);
+		assertThat(accounts.balance(a)).isZero();
+		assertThat(accounts.balance(b)).isEqualTo(1000);
+		Integer transfersFromA = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM transfers WHERE from_account_id = ?", Integer.class, a);
+		assertThat(transfersFromA).isEqualTo(20);
+		assertLedgerIsConsistent(a, b);
+	}
+
+	@Test
+	void hundredTransfersInOppositeDirectionsAtOnceDoNotDeadlock() throws Exception {
+		UUID a = account(100_000); // $1,000.00
+		UUID b = account(100_000);
+		List<TransferCommand> crossing = new ArrayList<>();
+		for (int i = 0; i < 100; i++) {
+			// 50 go A -> B, 50 go B -> A, all released at the same moment
+			crossing.add(i % 2 == 0
+					? new TransferCommand(a, b, 100, "CAD")
+					: new TransferCommand(b, a, 100, "CAD"));
+		}
+
+		List<Outcome> outcomes = runAtOnceLikeRealRequests(crossing);
+
+		// All 100 must succeed. Wrong lock ordering would show up here as OTHER_ERROR (deadlock).
+		assertThat(outcomes).hasSize(100).containsOnly(Outcome.OK);
+		// 50 x $1.00 each way: both end where they started.
+		assertThat(accounts.balance(a)).isEqualTo(100_000);
+		assertThat(accounts.balance(b)).isEqualTo(100_000);
+		assertLedgerIsConsistent(a, b);
+	}
+
+	// ---------------------------------------------------------------- smaller versions (item 1)
 
 	@Test
 	void twoTransfersOf800FromABalanceOf1000_onlyOneSucceeds() throws Exception {
