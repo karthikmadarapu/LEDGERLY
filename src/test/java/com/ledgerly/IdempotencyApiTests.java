@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -24,12 +25,16 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 
 import com.jayway.jsonpath.JsonPath;
+import com.ledgerly.TestUsers.TestUser;
+import com.ledgerly.account.AccountRepository;
 import com.ledgerly.account.AccountService;
 import com.ledgerly.idempotency.IdempotentTransferService;
 import com.ledgerly.transfer.TransferCommand;
+import com.ledgerly.user.UserService;
 
 /**
  * Item 8: the same Idempotency-Key never moves money twice.
+ * Since V5 keys are per user: the same key string from two different users are two different keys.
  */
 @Import(TestcontainersConfiguration.class)
 @SpringBootTest
@@ -46,22 +51,47 @@ class IdempotencyApiTests {
 	AccountService accounts;
 
 	@Autowired
+	AccountRepository accountRepository;
+
+	@Autowired
 	IdempotentTransferService idempotentTransfers;
 
-	/** A CAD account that starts with $10.00 (1000 cents). */
-	private UUID account() {
-		UUID id = accounts.create("Test", "CAD").getId();
+	@Autowired
+	UserService users;
+
+	TestUser me;
+
+	@BeforeEach
+	void logIn() {
+		me = TestUsers.customer(users);
+	}
+
+	/** A CAD account owned by "owner" that starts with $10.00 (1000 cents). */
+	private UUID account(TestUser owner) {
+		UUID id = accounts.create(owner.principal(), "Test", "CAD").getId();
 		TestFunding.fund(jdbc, id, 1000);
 		return id;
 	}
 
-	private ResultActions postTransfer(String key, UUID from, UUID to, long amount) throws Exception {
-		return mvc.perform(post("/api/transfers")
+	private UUID account() {
+		return account(me);
+	}
+
+	private long balance(UUID account) {
+		return accountRepository.balanceOf(account);
+	}
+
+	private ResultActions postTransfer(TestUser as, String key, UUID from, UUID to, long amount) throws Exception {
+		return mvc.perform(post("/api/transfers").with(as.login())
 				.header("Idempotency-Key", key)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("""
 						{"fromAccountId":"%s","toAccountId":"%s","amount":%d,"currency":"CAD"}
 						""".formatted(from, to, amount)));
+	}
+
+	private ResultActions postTransfer(String key, UUID from, UUID to, long amount) throws Exception {
+		return postTransfer(me, key, from, to, amount);
 	}
 
 	private int transfersFrom(UUID account) {
@@ -89,8 +119,8 @@ class IdempotencyApiTests {
 		assertThat((String) JsonPath.read(second, "$.id")).isEqualTo(JsonPath.read(first, "$.id"));
 		// ...but the money moved once.
 		assertThat(transfersFrom(a)).isEqualTo(1);
-		assertThat(accounts.balance(a)).isEqualTo(500);  // 1000 - 500, once
-		assertThat(accounts.balance(b)).isEqualTo(1500); // 1000 + 500, once
+		assertThat(balance(a)).isEqualTo(500);  // 1000 - 500, once
+		assertThat(balance(b)).isEqualTo(1500); // 1000 + 500, once
 	}
 
 	@Test
@@ -105,7 +135,7 @@ class IdempotencyApiTests {
 				.andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("different request")));
 
 		assertThat(transfersFrom(a)).isEqualTo(1);
-		assertThat(accounts.balance(a)).isEqualTo(500); // still only the first transfer
+		assertThat(balance(a)).isEqualTo(500); // still only the first transfer
 	}
 
 	@Test
@@ -114,14 +144,36 @@ class IdempotencyApiTests {
 		UUID b = account();
 		postTransfer(UUID.randomUUID().toString(), a, b, 500).andExpect(status().isCreated());
 		postTransfer(UUID.randomUUID().toString(), a, b, 500).andExpect(status().isCreated());
-		assertThat(accounts.balance(a)).isZero(); // 1000 - 500 - 500
+		assertThat(balance(a)).isZero(); // 1000 - 500 - 500
+	}
+
+	@Test
+	void twoUsersCanUseTheSameKeyStringIndependently() throws Exception {
+		TestUser other = TestUsers.customer(users);
+		UUID mine = account(me);
+		UUID theirs = account(other);
+		UUID target = account(me);
+		String sharedKey = "payment-1"; // both clients happen to pick the same key
+
+		String first = postTransfer(me, sharedKey, mine, target, 100)
+				.andExpect(status().isCreated())
+				.andExpect(header().string("Idempotent-Replayed", "false"))
+				.andReturn().getResponse().getContentAsString();
+		String second = postTransfer(other, sharedKey, theirs, target, 200)
+				.andExpect(status().isCreated())
+				.andExpect(header().string("Idempotent-Replayed", "false")) // NOT treated as a retry
+				.andReturn().getResponse().getContentAsString();
+
+		assertThat((String) JsonPath.read(second, "$.id")).isNotEqualTo(JsonPath.read(first, "$.id"));
+		assertThat(balance(mine)).isEqualTo(900);
+		assertThat(balance(theirs)).isEqualTo(800);
 	}
 
 	@Test
 	void missingIdempotencyKeyIsRejectedWith400() throws Exception {
 		UUID a = account();
 		UUID b = account();
-		mvc.perform(post("/api/transfers")
+		mvc.perform(post("/api/transfers").with(me.login())
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("""
 						{"fromAccountId":"%s","toAccountId":"%s","amount":500,"currency":"CAD"}
@@ -141,7 +193,7 @@ class IdempotencyApiTests {
 		CountDownLatch gate = new CountDownLatch(1);
 		Callable<UUID> request = () -> {
 			gate.await();
-			return idempotentTransfers.transfer(key, cmd).transfer().getId();
+			return idempotentTransfers.transfer(me.principal(), key, cmd).transfer().getId();
 		};
 		try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
 			Future<UUID> r1 = pool.submit(request);
@@ -152,7 +204,7 @@ class IdempotencyApiTests {
 			assertThat(r1.get()).isEqualTo(r2.get());
 		}
 		assertThat(transfersFrom(a)).isEqualTo(1);
-		assertThat(accounts.balance(a)).isEqualTo(500);
-		assertThat(accounts.balance(b)).isEqualTo(1500);
+		assertThat(balance(a)).isEqualTo(500);
+		assertThat(balance(b)).isEqualTo(1500);
 	}
 }
