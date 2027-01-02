@@ -23,9 +23,20 @@ class SchemaConstraintsTests {
 	@Autowired
 	JdbcTemplate jdbc;
 
+	private UUID user(String username) {
+		return jdbc.queryForObject(
+				"INSERT INTO users (username, password_hash, role) VALUES (?, 'hash', 'CUSTOMER') RETURNING id",
+				UUID.class, username);
+	}
+
+	private UUID user() {
+		return user("schema-" + UUID.randomUUID().toString().substring(0, 8));
+	}
+
 	private UUID account(String name) {
 		return jdbc.queryForObject(
-				"INSERT INTO accounts (name, currency) VALUES (?, 'CAD') RETURNING id", UUID.class, name);
+				"INSERT INTO accounts (name, currency, owner_id) VALUES (?, 'CAD', ?) RETURNING id",
+				UUID.class, name, user());
 	}
 
 	private UUID transfer(UUID from, UUID to, long amount) {
@@ -77,15 +88,49 @@ class SchemaConstraintsTests {
 	}
 
 	@Test
-	void sameIdempotencyKeyTwiceIsRejected() {
+	void sameIdempotencyKeyTwiceForTheSameUserIsRejected() {
 		UUID a = account("A");
 		UUID b = account("B");
 		UUID t = transfer(a, b, 500);
+		UUID u = user();
 		String key = "key-" + UUID.randomUUID();
-		String insert = "INSERT INTO idempotency_keys (idempotency_key, request_hash, transfer_id) VALUES (?, 'hash', ?)";
-		jdbc.update(insert, key, t);
-		assertThatThrownBy(() -> jdbc.update(insert, key, t))
+		String insert = "INSERT INTO idempotency_keys (user_id, idempotency_key, request_hash, transfer_id) VALUES (?, ?, 'hash', ?)";
+		jdbc.update(insert, u, key, t);
+		assertThatThrownBy(() -> jdbc.update(insert, u, key, t))
 				.isInstanceOf(DuplicateKeyException.class);
 	}
 
+	// ---------------------------------------------------------------- V5: users and ownership
+
+	@Test
+	void duplicateUsernameIsRejected() {
+		String name = "dup-" + UUID.randomUUID().toString().substring(0, 8);
+		user(name);
+		assertThatThrownBy(() -> user(name))
+				.isInstanceOf(DuplicateKeyException.class)
+				.hasMessageContaining("users_username_unique");
+	}
+
+	@Test
+	void uppercaseUsernameIsRejected() {
+		assertThatThrownBy(() -> user("Karthik-" + UUID.randomUUID().toString().substring(0, 8)))
+				.isInstanceOf(DataIntegrityViolationException.class)
+				.hasMessageContaining("users_username_lowercase");
+	}
+
+	@Test
+	void unknownRoleIsRejected() {
+		assertThatThrownBy(() -> jdbc.update(
+				"INSERT INTO users (username, password_hash, role) VALUES (?, 'hash', 'BOSS')",
+				"boss-" + UUID.randomUUID().toString().substring(0, 8)))
+				.isInstanceOf(DataIntegrityViolationException.class)
+				.hasMessageContaining("users_role_valid");
+	}
+
+	@Test
+	void accountWithoutOwnerIsRejected() {
+		assertThatThrownBy(() -> jdbc.update("INSERT INTO accounts (name, currency) VALUES ('Orphan', 'CAD')"))
+				.isInstanceOf(DataIntegrityViolationException.class)
+				.hasMessageContaining("owner_id");
+	}
 }
