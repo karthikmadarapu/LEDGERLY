@@ -10,6 +10,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import java.util.UUID;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -22,12 +23,16 @@ import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.jayway.jsonpath.JsonPath;
+import com.ledgerly.TestUsers.TestUser;
+import com.ledgerly.account.AccountRepository;
 import com.ledgerly.account.AccountService;
 import com.ledgerly.transfer.TransferCommand;
 import com.ledgerly.transfer.TransferService;
+import com.ledgerly.user.UserService;
 
 /**
  * Item 7: a transfer is one debit + one credit, saved in one database transaction.
+ * "me" owns every account in these tests; cross-user cases live in SecurityApiTests.
  */
 @Import(TestcontainersConfiguration.class)
 @SpringBootTest
@@ -44,21 +49,34 @@ class TransferApiTests {
 	AccountService accounts;
 
 	@Autowired
+	AccountRepository accountRepository;
+
+	@Autowired
 	TransferService transferService;
 
 	@Autowired
 	TransactionTemplate tx;
 
+	@Autowired
+	UserService users;
+
+	TestUser me;
+
+	@BeforeEach
+	void logIn() {
+		me = TestUsers.customer(users);
+	}
+
 	private UUID account(String currency) {
-		return accounts.create("Test", currency).getId();
+		return accounts.create(me.principal(), "Test", currency).getId();
 	}
 
 	private long balance(UUID account) {
-		return accounts.balance(account);
+		return accountRepository.balanceOf(account);
 	}
 
 	private ResultActions postTransfer(UUID from, UUID to, long amount, String currency) throws Exception {
-		return mvc.perform(post("/api/transfers")
+		return mvc.perform(post("/api/transfers").with(me.login())
 				.header("Idempotency-Key", UUID.randomUUID().toString())
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("""
@@ -88,7 +106,7 @@ class TransferApiTests {
 		assertThat(count).isEqualTo(2);
 		assertThat(sum).isZero();
 
-		mvc.perform(get("/api/transfers/{id}", transferId))
+		mvc.perform(get("/api/transfers/{id}", transferId).with(me.login()))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.fromAccountId").value(a.toString()));
 	}
@@ -159,6 +177,7 @@ class TransferApiTests {
 	void unknownAccountReturns404() throws Exception {
 		UUID a = account("CAD");
 		postTransfer(a, UUID.randomUUID(), 500, "CAD").andExpect(status().isNotFound());
+		postTransfer(UUID.randomUUID(), a, 500, "CAD").andExpect(status().isNotFound());
 		assertThat(balance(a)).isZero();
 	}
 

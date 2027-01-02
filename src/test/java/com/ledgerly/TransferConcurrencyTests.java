@@ -13,17 +13,21 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Function;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import com.ledgerly.TestUsers.TestUser;
+import com.ledgerly.account.AccountRepository;
 import com.ledgerly.account.AccountService;
 import com.ledgerly.idempotency.IdempotentTransferService;
 import com.ledgerly.transfer.InsufficientFundsException;
 import com.ledgerly.transfer.TransferCommand;
 import com.ledgerly.transfer.TransferService;
+import com.ledgerly.user.UserService;
 
 /**
  * Week 2: many transfers at the SAME moment.
@@ -55,8 +59,22 @@ class TransferConcurrencyTests {
 	@Autowired
 	IdempotentTransferService idempotentTransfers;
 
+	@Autowired
+	AccountRepository accountRepository;
+
+	@Autowired
+	UserService users;
+
+	/** Owns every account in these tests, so it's allowed to send in both directions. */
+	TestUser owner;
+
+	@BeforeEach
+	void createOwner() {
+		owner = TestUsers.customer(users);
+	}
+
 	private UUID account(long openingBalance) {
-		UUID id = accounts.create("Test", "CAD").getId();
+		UUID id = accounts.create(owner.principal(), "Test", "CAD").getId();
 		if (openingBalance > 0) {
 			TestFunding.fund(jdbc, id, openingBalance);
 		}
@@ -73,7 +91,8 @@ class TransferConcurrencyTests {
 	 * the same path a real POST /api/transfers request takes.
 	 */
 	private List<Outcome> runAtOnceLikeRealRequests(List<TransferCommand> commands) throws InterruptedException {
-		return runAtOnce(commands, cmd -> idempotentTransfers.transfer(UUID.randomUUID().toString(), cmd));
+		return runAtOnce(commands,
+				cmd -> idempotentTransfers.transfer(owner.principal(), UUID.randomUUID().toString(), cmd));
 	}
 
 	/** Runs all tasks at exactly the same moment and returns what each one did. */
@@ -126,7 +145,7 @@ class TransferConcurrencyTests {
 	 */
 	private void assertLedgerIsConsistent(UUID... testAccounts) {
 		for (UUID id : testAccounts) {
-			assertThat(accounts.balance(id)).as("balance of %s", id).isNotNegative();
+			assertThat(accountRepository.balanceOf(id)).as("balance of %s", id).isNotNegative();
 		}
 		Integer unbalancedTransfers = jdbc.queryForObject("""
 				SELECT COUNT(*) FROM (
@@ -153,8 +172,8 @@ class TransferConcurrencyTests {
 		assertThat(outcomes).filteredOn(o -> o == Outcome.OK).hasSize(20);
 		assertThat(outcomes).filteredOn(o -> o == Outcome.INSUFFICIENT_FUNDS).hasSize(80);
 		assertThat(outcomes).doesNotContain(Outcome.OTHER_ERROR);
-		assertThat(accounts.balance(a)).isZero();
-		assertThat(accounts.balance(b)).isEqualTo(1000);
+		assertThat(accountRepository.balanceOf(a)).isZero();
+		assertThat(accountRepository.balanceOf(b)).isEqualTo(1000);
 		Integer transfersFromA = jdbc.queryForObject(
 				"SELECT COUNT(*) FROM transfers WHERE from_account_id = ?", Integer.class, a);
 		assertThat(transfersFromA).isEqualTo(20);
@@ -178,8 +197,8 @@ class TransferConcurrencyTests {
 		// All 100 must succeed. Wrong lock ordering would show up here as OTHER_ERROR (deadlock).
 		assertThat(outcomes).hasSize(100).containsOnly(Outcome.OK);
 		// 50 x $1.00 each way: both end where they started.
-		assertThat(accounts.balance(a)).isEqualTo(100_000);
-		assertThat(accounts.balance(b)).isEqualTo(100_000);
+		assertThat(accountRepository.balanceOf(a)).isEqualTo(100_000);
+		assertThat(accountRepository.balanceOf(b)).isEqualTo(100_000);
 		assertLedgerIsConsistent(a, b);
 	}
 
@@ -194,8 +213,8 @@ class TransferConcurrencyTests {
 		List<Outcome> outcomes = runAtOnce(List.of(send800, send800));
 
 		assertThat(outcomes).containsExactlyInAnyOrder(Outcome.OK, Outcome.INSUFFICIENT_FUNDS);
-		assertThat(accounts.balance(a)).isEqualTo(200); // never -600
-		assertThat(accounts.balance(b)).isEqualTo(800);
+		assertThat(accountRepository.balanceOf(a)).isEqualTo(200); // never -600
+		assertThat(accountRepository.balanceOf(b)).isEqualTo(800);
 	}
 
 	@Test
@@ -212,8 +231,8 @@ class TransferConcurrencyTests {
 		// 1000 / 200 = exactly 5 can succeed. The other 5 must be refused, not overdraw.
 		assertThat(outcomes).filteredOn(o -> o == Outcome.OK).hasSize(5);
 		assertThat(outcomes).filteredOn(o -> o == Outcome.INSUFFICIENT_FUNDS).hasSize(5);
-		assertThat(accounts.balance(a)).isZero();
-		assertThat(accounts.balance(b)).isEqualTo(1000);
+		assertThat(accountRepository.balanceOf(a)).isZero();
+		assertThat(accountRepository.balanceOf(b)).isEqualTo(1000);
 	}
 
 	@Test
@@ -233,7 +252,7 @@ class TransferConcurrencyTests {
 		// Every single one must succeed. A deadlock would show up as OTHER_ERROR.
 		assertThat(outcomes).containsOnly(Outcome.OK);
 		// 10 each way of the same amount: both balances end where they started.
-		assertThat(accounts.balance(a)).isEqualTo(100_000);
-		assertThat(accounts.balance(b)).isEqualTo(100_000);
+		assertThat(accountRepository.balanceOf(a)).isEqualTo(100_000);
+		assertThat(accountRepository.balanceOf(b)).isEqualTo(100_000);
 	}
 }

@@ -1,5 +1,6 @@
 package com.ledgerly.account;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -14,6 +15,9 @@ import jakarta.persistence.LockModeType;
  * Spring writes the implementation for us: save(), findById(), existsById(), ...
  */
 public interface AccountRepository extends JpaRepository<Account, UUID> {
+
+	/** "My accounts". Fast thanks to idx_accounts_owner (V5). */
+	List<Account> findByOwnerIdOrderByCreatedAtAsc(UUID ownerId);
 
 	/**
 	 * Reads the account AND locks its row until the current transaction ends:

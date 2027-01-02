@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.ledgerly.idempotency.IdempotentTransferService;
+import com.ledgerly.user.LedgerlyUser;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -23,8 +25,9 @@ import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
 /**
- * POST /api/transfers   (header: Idempotency-Key)   move money, at most once per key
- * GET  /api/transfers/{id}                          read a transfer
+ * POST /api/transfers   (header: Idempotency-Key)   move money from MY account, at most once per key
+ * GET  /api/transfers/{id}                          read a transfer I'm part of (ADMIN: any)
+ * Both need a login; "me" comes from Spring Security, never from the body.
  */
 @RestController
 @RequestMapping("/api/transfers")
@@ -59,9 +62,10 @@ public class TransferController {
 
 	@PostMapping
 	public ResponseEntity<TransferResponse> create(
+			@AuthenticationPrincipal LedgerlyUser me,
 			@RequestHeader("Idempotency-Key") @NotBlank @Size(max = 255) String idempotencyKey,
 			@Valid @RequestBody TransferRequest request) {
-		var result = idempotentTransfers.transfer(idempotencyKey, request.toCommand());
+		var result = idempotentTransfers.transfer(me, idempotencyKey, request.toCommand());
 		Transfer t = result.transfer();
 		return ResponseEntity
 				.created(URI.create("/api/transfers/" + t.getId()))
@@ -71,7 +75,7 @@ public class TransferController {
 	}
 
 	@GetMapping("/{id}")
-	public TransferResponse get(@PathVariable UUID id) {
-		return TransferResponse.from(transfers.get(id));
+	public TransferResponse get(@AuthenticationPrincipal LedgerlyUser me, @PathVariable UUID id) {
+		return TransferResponse.from(transfers.getVisibleTo(me, id));
 	}
 }
