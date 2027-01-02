@@ -35,18 +35,31 @@ public class Account {
 	@Column(name = "created_at", nullable = false, updatable = false)
 	private Instant createdAt;
 
+	/** The user this account belongs to (V5). Set once at creation, never changed. */
+	@Column(name = "owner_id", nullable = false, updatable = false)
+	private UUID ownerId;
+
 	/** Required by JPA. Not for our own code. */
 	protected Account() {
 	}
 
-	public Account(String name, String currency) {
+	public Account(String name, String currency, UUID ownerId) {
 		this.name = name;
 		this.currency = currency;
+		this.ownerId = ownerId;
 		this.createdAt = Instant.now();
 	}
 
 	public UUID getId() {
 		return id;
+	}
+
+	public UUID getOwnerId() {
+		return ownerId;
+	}
+
+	public boolean isOwnedBy(UUID userId) {
+		return ownerId.equals(userId);
 	}
 
 	public String getName() {
