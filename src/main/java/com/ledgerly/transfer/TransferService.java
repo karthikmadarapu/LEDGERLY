@@ -8,6 +8,7 @@ import org.springframework.transaction.annotation.Transactional;
 import com.ledgerly.account.Account;
 import com.ledgerly.account.AccountNotFoundException;
 import com.ledgerly.account.AccountRepository;
+import com.ledgerly.user.LedgerlyUser;
 
 /**
  * Item 7: a transfer = one transfer row + one debit + one credit, saved in ONE transaction.
@@ -17,6 +18,9 @@ import com.ledgerly.account.AccountRepository;
  *
  * Week 2: lock both accounts (in a fixed order) BEFORE checking the balance,
  * so two transfers can't both spend the same money, and can't deadlock.
+ *
+ * This is the money engine: transfer() checks the LEDGER rules only. Whether the caller is
+ * ALLOWED to send from the account is checked before this, in IdempotentTransferService.
  */
 @Service
 public class TransferService {
@@ -71,9 +75,18 @@ public class TransferService {
 		return transfer;
 	}
 
+	/** Visible to ADMIN, or to whoever owns the sending or the receiving account. Anyone else: 403. */
 	@Transactional(readOnly = true)
-	public Transfer get(UUID id) {
-		return transfers.findById(id).orElseThrow(() -> new TransferNotFoundException(id));
+	public Transfer getVisibleTo(LedgerlyUser me, UUID id) {
+		Transfer transfer = transfers.findById(id).orElseThrow(() -> new TransferNotFoundException(id));
+		if (me.isAdmin() || ownedBy(transfer.getFromAccountId(), me) || ownedBy(transfer.getToAccountId(), me)) {
+			return transfer;
+		}
+		throw new TransferAccessDeniedException(id);
+	}
+
+	private boolean ownedBy(UUID accountId, LedgerlyUser me) {
+		return accounts.findById(accountId).map(a -> a.isOwnedBy(me.id())).orElse(false);
 	}
 
 	/**
